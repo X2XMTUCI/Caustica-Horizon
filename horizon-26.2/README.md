@@ -1,6 +1,6 @@
 # Caustica Horizon for Fabric 26.2 · MFG Vulkan 1.2.1
 
-[Download the four modules](https://github.com/X2XMTUCI/Caustica/releases/tag/horizon-26.2-mfg-1.2.1) · [Build instructions](BUILD.md) · [Base commit](https://github.com/West68/Caustica-Horizon/commit/505a852fefbd5c6c77fb646cd3bdadc7c9649d1a)
+[Download the four modules](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-mfg-1.2.1) · [Build instructions](BUILD.md) · [Base commit](https://github.com/West68/Caustica-Horizon/commit/505a852fefbd5c6c77fb646cd3bdadc7c9649d1a)
 
 This branch extends [West68/Caustica-Horizon 3.2.0-alpha.9](https://github.com/West68/Caustica-Horizon/releases/tag/3.2.0-alpha.9) on the shared [Caustica](https://github.com/ComfyFluffy/Caustica) fork network. The branch targets the 26.2 Vulkan client. Its changes live in this directory so the original multi-version source tree can still be built separately.
 
@@ -10,10 +10,10 @@ This branch extends [West68/Caustica-Horizon 3.2.0-alpha.9](https://github.com/W
 
 | Модуль | Для чего нужен |
 | --- | --- |
-| [Caustica Horizon](https://github.com/X2XMTUCI/Caustica/releases/download/horizon-26.2-mfg-1.2.1/Caustica-Horizon-26.2-fabric-3.2.0-alpha.9-local.jar) | Основной рендерер. Fabric 26.2, Fabric Loader от 0.19.3, Fabric API, Java от 25. В тесте использовалась Java 26. |
-| [MFG Vulkan 1.2.1](https://github.com/X2XMTUCI/Caustica/releases/download/horizon-26.2-mfg-1.2.1/Caustica-MFG-Vulkan-26.2-1.2.1.jar) | Поздняя коррекция поворота камеры для Windows x64, совместимая с DLSS-G. Требуется установленный MFG Unlock для ReShade. |
-| [Voxy Bridge](https://github.com/X2XMTUCI/Caustica/releases/download/horizon-26.2-mfg-1.2.1/caustica-horizon-voxy-1.10.0%2Bmc26.2.jar) | Для Voxy 0.2.19-beta, Fabric Loader от 0.19.5. Поддержка LOD, данных SeedGen и динамических блоков. В меню доступны адаптивная сетка, 4×4 и 8×8. |
-| [Aeronautics Bridge](https://github.com/X2XMTUCI/Caustica/releases/download/horizon-26.2-mfg-1.2.1/aeronautics-caustica-26.2-1.0.0.jar) | Для Sable 2.0.6-port.2+mc26.2 и Aeronautics 1.3.2-port.1+mc26.2. Требует Fabric API от 0.161.0+26.2 и Loader от 0.19.5. |
+| [Caustica Horizon](https://github.com/X2XMTUCI/Caustica-Horizon/releases/download/horizon-26.2-mfg-1.2.1/Caustica-Horizon-26.2-fabric-3.2.0-alpha.9-local.jar) | Основной рендерер. Fabric 26.2, Fabric Loader от 0.19.3, Fabric API, Java от 25. В тесте использовалась Java 26. |
+| [MFG Vulkan 1.2.1](https://github.com/X2XMTUCI/Caustica-Horizon/releases/download/horizon-26.2-mfg-1.2.1/Caustica-MFG-Vulkan-26.2-1.2.1.jar) | Поздняя коррекция поворота камеры для Windows x64, совместимая с DLSS-G. Требуется установленный MFG Unlock для ReShade. |
+| [Voxy Bridge](https://github.com/X2XMTUCI/Caustica-Horizon/releases/download/horizon-26.2-mfg-1.2.1/caustica-horizon-voxy-1.10.0%2Bmc26.2.jar) | Для Voxy 0.2.19-beta, Fabric Loader от 0.19.5. Поддержка LOD, данных SeedGen и динамических блоков. В меню доступны адаптивная сетка, 4×4 и 8×8. |
+| [Aeronautics Bridge](https://github.com/X2XMTUCI/Caustica-Horizon/releases/download/horizon-26.2-mfg-1.2.1/aeronautics-caustica-26.2-1.0.0.jar) | Для Sable 2.0.6-port.2+mc26.2 и Aeronautics 1.3.2-port.1+mc26.2. Требует Fabric API от 0.161.0+26.2 и Loader от 0.19.5. |
 
 Клиент с Physics Mod Pro и дополнительными мостами проверялся в составе локальной сборки. Другие моды, ресурспаки и персональные конфиги в релиз не входят.
 
