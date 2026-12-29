@@ -1,5 +1,7 @@
 # Caustica Horizon for Fabric 26.2 · MFG Vulkan 1.2.1
 
+**[OpenCL and terrain add-ons](performance/README.md)** · [Download the update](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-opencl-0.1.0)
+
 [Download the four modules](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-mfg-1.2.1) · [Build instructions](BUILD.md) · [Base commit](https://github.com/West68/Caustica-Horizon/commit/505a852fefbd5c6c77fb646cd3bdadc7c9649d1a)
 
 This branch extends [West68/Caustica-Horizon 3.2.0-alpha.9](https://github.com/West68/Caustica-Horizon/releases/tag/3.2.0-alpha.9) on the shared [Caustica](https://github.com/ComfyFluffy/Caustica) fork network. The branch targets the 26.2 Vulkan client. Its changes live in this directory so the original multi-version source tree can still be built separately.

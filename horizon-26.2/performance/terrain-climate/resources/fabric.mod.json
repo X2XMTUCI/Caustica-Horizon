@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "terrain_climate",
+  "version": "0.1.0",
+  "name": "Terrain Climate",
+  "description": "OpenCL climate sampling for TerraBlender, preserving the positional biome resolver.",
+  "environment": "*",
+  "mixins": [
+    "terrain-climate.mixins.json"
+  ],
+  "depends": {
+    "minecraft": "26.2",
+    "java": ">=25",
+    "fabricloader": ">=0.19.5",
+    "c2me-opts-accel-opencl": "=0.4.2-alpha.0.73+26.2",
+    "terrablender": "=26.2.0.0.2"
+  }
+}

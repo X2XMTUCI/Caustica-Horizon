@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "dev.keyrin.streaming.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "plugin": "dev.keyrin.streaming.mixin.Guard",
+  "client": [
+    "QueueMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "package": "dev.keyrin.voxy.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "IngestMixin",
+    "SeedWriterMixin",
+    "LifecycleMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

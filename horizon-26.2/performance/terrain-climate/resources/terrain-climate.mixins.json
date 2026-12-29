@@ -1,0 +1,14 @@
+{
+  "required": true,
+  "package": "dev.keyrin.climate.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "plugin": "dev.keyrin.climate.mixin.Guard",
+  "mixins": [
+    "SourceMixin",
+    "BatchMixin",
+    "SamplerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

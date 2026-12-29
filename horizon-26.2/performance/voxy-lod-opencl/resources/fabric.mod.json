@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "voxy_lod_opencl",
+  "version": "0.1.0+26.2",
+  "name": "Voxy LOD OpenCL",
+  "description": "GPU downsampling for native Voxy chunk ingestion and optional Voxy SeedGen.",
+  "environment": "client",
+  "mixins": [
+    "voxy-lod.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "26.2",
+    "java": ">=25",
+    "voxy": "=0.2.19-beta",
+    "c2me-opts-accel-opencl": "=0.4.2-alpha.0.73+26.2"
+  },
+  "breaks": {
+    "voxyseedgen": [
+      "<0.3.1",
+      ">0.3.1"
+    ]
+  }
+}
