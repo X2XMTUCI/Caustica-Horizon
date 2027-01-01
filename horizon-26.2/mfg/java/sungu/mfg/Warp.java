@@ -20,9 +20,26 @@ import static org.lwjgl.vulkan.KHRExternalSemaphoreWin32.*;
 
 public final class Warp {
     private static native int config();
-    private static native boolean turn(float[] matrices,double yaw,double pitch,float[] transforms);
+    static native boolean turn(float[] matrices,double yaw,double pitch,float[] transforms);
     private static TurnPass fast;
     private static boolean useNgx;
+    // Keep both passes resident. Switching the late turn must never drain the GPU or
+    // reset the DLSS-G guide history. Vulkan turns are now strictly opt-in for the NGX backend.
+    private static final boolean AUTO_TURN=Boolean.getBoolean("caustica.mfg.autoTurn");
+    private static final boolean LEGACY_SUBMIT=Boolean.getBoolean("caustica.mfg.legacySubmit");
+    private static long lastMotion,fastFrames,ngxFrames;
+    private static boolean quickTurn(long now,double yaw,double pitch){
+        if(!useNgx)return true;
+        if(first || fast==null || (yaw==0 && pitch==0))return false;
+        long gap=now-lastMotion;
+        boolean moving=lastMotion!=0 && gap>=0 && gap<=200_000_000L;
+        lastMotion=now;
+        return moving || yaw*yaw+pitch*pitch>=0.25*0.25;
+    }
+    private static String modeName(){
+        if(!useNgx)return "Vulkan Fast";
+        return direct!=null?"NGX 15 Vulkan":fast!=null?"Auto NGX 15 + Vulkan":"NGX 15";
+    }
     private static native boolean dispatch(long hwnd);
     private static native long[] open(long luid,int w,int h,int dw,int dh);
     private static native int evaluate(long ready,float[] matrices,double yaw,double pitch);
@@ -37,6 +54,11 @@ public final class Warp {
     private static int lead=-1;
     private static final float[] matrix=new float[32];
     private static Shared shared;
+    private static VkNgx direct;
+    private static boolean preferDirect=!Boolean.getBoolean("caustica.mfg.ngxD3D12")&&!AUTO_TURN;
+    static native int vkStart(long instance,long physical,long device,long[] handles,int width,int height,int dw,int dh);
+    static native int vkRun(long cmd,float[] matrices,double yaw,double pitch);
+    static native void vkClose();
 
     private static void load() throws Exception {
         if(!System.getProperty("os.name").startsWith("Windows")) {disabled=true;return;}
@@ -160,18 +182,21 @@ public final class Warp {
             scene.release(dev);z.release(dev);close();
         }
     }
-    public static void tag(org.spongepowered.asm.mixin.injection.invoke.arg.Args args){FrameHistory.tag(args);}
+    public static void tag(org.spongepowered.asm.mixin.injection.invoke.arg.Args args,RtImage z,RtImage mv){FrameHistory.tag(args,z,mv);}
     public static void submitted(boolean ok){FrameHistory.submitted(ok);}
     public static void release() {
-        if(shared!=null||fast!=null){
+        if(shared!=null||fast!=null||direct!=null){
+            lastMotion=0;
+            VkNgx previous=direct;direct=null;
             Shared old=shared;shared=null;
             TurnPass pass=fast;fast=null;
             RenderSystem.getDevice().createCommandEncoder().submit();
-            vkDeviceWaitIdle(old!=null?old.dev:pass.vk);
+            vkDeviceWaitIdle(previous!=null?previous.vk:old!=null?old.dev:pass.vk);
+            if(previous!=null)previous.destroy();
             FrameHistory.release();
             if(old!=null)old.release();
             if(pass!=null)pass.destroy();
-            LOG.info("MFG-VK closed. Processed {} warped frames out of {} world frames, motion={}",warps,frames,mouseFrames);
+            LOG.info("MFG-VK closed. Processed {} warped frames out of {} world frames, motion={}, NGX={}, Vulkan={}",warps,frames,mouseFrames,ngxFrames,fastFrames);
         }
     }
     public static void beforeUi(RenderTarget main,RtImage depth,Matrix4f proj,Matrix4f view,boolean hdr) {
@@ -193,7 +218,7 @@ public final class Warp {
                 int current=state>0?state&255:state;
                 if(current>0 && useNgx!=ngx){release();notice=true;lastFrame=0;first=true;}
                 if(current>0)useNgx=ngx;
-                if(current!=lead||nextCheck==0)LOG.info("MFG-VK Frame Warp {}",current<0?"MFG Unlock missing or XPAR active":current==0?"OFF":"ON "+(useNgx?"NGX 15":"Vulkan Fast")+" (lead <= "+current+" ms)");
+                if(current!=lead||nextCheck==0)LOG.info("MFG-VK Frame Warp {}",current<0?"MFG Unlock missing or XPAR active":current==0?"OFF":"ON "+(useNgx?(AUTO_TURN?"NGX 15 + automatic Vulkan turns":"NGX 15"):"Vulkan Fast")+" (lead <= "+current+" ms)");
                 if(current!=lead && nextCheck!=0){notice=true;lastFrame=0;}
                 lead=current;nextCheck=now+350000000L;
             }
@@ -209,6 +234,8 @@ public final class Warp {
             if(warned){notice=true;lastFrame=0;}
             warned=false;
             if(!(main.getColorTexture() instanceof VulkanGpuTexture image)||depth.format!=VK_FORMAT_R32_SFLOAT||main.width<=0||main.height<=0)return;
+            if(direct!=null&&(direct.vk!=ctx.vk()||direct.width!=main.width||direct.height!=main.height||
+                    direct.z.width!=depth.width||direct.z.height!=depth.height))release();
             if(shared!=null&&(shared.scene.w!=main.width||shared.scene.h!=main.height||shared.z.w!=depth.width||shared.z.h!=depth.height))release();
             if(!useNgx){
                 if(fast!=null&&(fast.width!=main.width||fast.height!=main.height))release();
@@ -218,10 +245,33 @@ public final class Warp {
                     first=false;lastFrame=0;notice=true;
                     LOG.info("MFG-VK Fast ready {}x{}, Vulkan only",main.width,main.height);
                 }
-            }else if(shared==null){
+            }else if(direct==null && shared==null && preferDirect){
+                VkNgx candidate=new VkNgx(ctx,main.width,main.height);
+                direct=candidate;
+                try {
+                    candidate.create(ctx,depth);
+                    LOG.info("MFG-VK 1.2.4 NVIDIA NGX Vulkan path ready {}x{}",main.width,main.height);
+                    first=true;lastFrame=0;
+                }catch(Exception e){
+                    LOG.warn("MFG-VK direct NGX unavailable. Using NGX on D3D12",e);
+                    preferDirect=false;release();
+                }
+            }
+            if(useNgx&&direct==null&&shared==null){
                 shared=new Shared(ctx,main.width,main.height,depth.width,depth.height);
                 shared.init();
-                LOG.info("MFG-VK edge correction 1.2.1, projection m00={} m11={} m22={} m23={} m32={}",proj.m00(),proj.m11(),proj.m22(),proj.m23(),proj.m32());
+                if(AUTO_TURN){
+                    TurnPass candidate=new TurnPass(ctx,main.width,main.height);
+                    try {
+                        candidate.create(ctx);
+                        fast=candidate;
+                        LOG.info("MFG-VK automatic Vulkan turns ready {}x{}",main.width,main.height);
+                    } catch(Exception failure){
+                        candidate.destroy();
+                        LOG.warn("MFG-VK Vulkan turns unavailable, keeping NGX 15",failure);
+                    }
+                }
+                LOG.info("MFG-VK 1.2.4 NGX D3D12 submit="+(LEGACY_SUBMIT?"legacy":"batched")+", projection m00={} m11={} m22={} m23={} m32={}",proj.m00(),proj.m11(),proj.m22(),proj.m23(),proj.m32());
                 first=true;lastFrame=0;
             }
             boolean generating=RtDlssFg.enabled();
@@ -232,9 +282,10 @@ public final class Warp {
             double dx=0,dy=0;
             boolean received=eligible&&dt>0&&dt<120000000L&&dispatch(GLFWNativeWin32.glfwGetWin32Window(mc.getWindow().handle()));
             if(notice&&focus){
-                status(mc,!mc.options.getCameraType().isFirstPerson()?"PAUSED (F5)":!mc.options.rawMouseInput().get()?"RAW INPUT ?":!eligible?"PAUSED":("ON  |  "+(generating?"DLSS-G "+dev.comfyfluffy.caustica.rt.pipeline.RtStreamlineFg.INSTANCE.framesActuallyPresented()+"x  |  ":"")+(useNgx?"NGX 15":"Fast")+"  |  "+mouseFrames));
+                status(mc,!mc.options.getCameraType().isFirstPerson()?"PAUSED (F5)":!mc.options.rawMouseInput().get()?"RAW INPUT ?":!eligible?"PAUSED":("ON  |  "+(generating?"DLSS-G "+dev.comfyfluffy.caustica.rt.pipeline.RtStreamlineFg.INSTANCE.framesActuallyPresented()+"x  |  ":"")+modeName()+"  |  "+mouseFrames));
                 notice=false;
             }
+            if(!eligible || dt<=0 || dt>=120000000L)lastMotion=0;
             if(received) {
                 MouseAccess ma=(MouseAccess)(Object)mc.mouseHandler;
                 double f=mc.options.sensitivity().get()*0.6f+0.2f;
@@ -244,17 +295,29 @@ public final class Warp {
                 double pitch=mc.player.getXRot();
                 dy=Math.clamp(pitch+dy,-90.0,90.0)-pitch;
             }
-            // Test builds substitute an explicit controlled camera delta here.
             if(frames==240) LOG.info("MFG-VK input focus={} firstPerson={} raw={} eligible={} dispatch={}", focus,mc.options.getCameraType().isFirstPerson(),mc.options.rawMouseInput().get(),eligible,received);
             if(!first&&(dx==0&&dy==0))return;
             proj.get(matrix,0);view.get(matrix,16);
             if(!Float.isFinite(proj.m00()+proj.m11())||proj.m00()<=0||proj.m11()<=0||proj.m23()>-0.9f)return;
-            if(!useNgx){
+            if(quickTurn(now,dx,dy)){
                 if(!turn(matrix,dx,dy,generating?FrameHistory.transform:null))return;
                 fast.execute(ctx,image.vkImage(),matrix);
                 if(generating)FrameHistory.applied();
-                if(mouseFrames==0||mouseFrames%1000==0)LOG.info("MFG-VK Fast turn {}. Yaw={} pitch={} focused={} eligible={}",mouseFrames+1,dx,dy,focus,eligible);
-                mouseFrames++;warps++;
+                if(fastFrames==0||fastFrames%1000==0)LOG.info("MFG-VK Fast turn {}. Yaw={} pitch={} focused={} eligible={}",fastFrames+1,dx,dy,focus,eligible);
+                mouseFrames++;warps++;fastFrames++;
+                return;
+            }
+            if(direct!=null){
+                int code=direct.record(ctx,image.vkImage(),depth,matrix,dx,dy,generating?FrameHistory.transform:null);
+                if(code!=1){
+                    LOG.warn("MFG-VK Vulkan NGX evaluation failed 0x{}, switching to NGX D3D12",Integer.toHexString(code));
+                    preferDirect=false;release();notice=true;return;
+                }
+                if(generating&&(dx!=0||dy!=0))FrameHistory.applied();
+                if(first||ngxFrames==1||ngxFrames%1000==0)LOG.info("MFG-VK NVIDIA NGX 15 Vulkan evaluated {} yaw={} pitch={}",ngxFrames+1,dx,dy);
+                if(first)notice=true;
+                if(dx!=0||dy!=0)mouseFrames++;
+                warps++;ngxFrames++;first=false;
                 return;
             }
             Shared sh=shared;
@@ -262,7 +325,12 @@ public final class Warp {
             RtHost.Commands stream=ctx.host().commands();
             sh.transfer(stream,true,colour,depth.image);
             stream.signalSemaphore(sh.semaphore,sh.value+1,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-            RenderSystem.getDevice().createCommandEncoder().submit();
+            // The first evaluation initializes the NGX feature and can wait for the GPU.
+            // After warm-up Minecraft 26.2 puts signal and the subsequent wait into
+            // distinct VkSubmitInfo2 stages in the same submission. The D3D12 queue
+            // waits for the odd value before NGX and publishes the even value after it.
+            // Avoid rotating the command pools and waiting for the prior frame here.
+            if(first||LEGACY_SUBMIT)RenderSystem.getDevice().createCommandEncoder().submit();
             int result=evaluate(sh.value+1,matrix,dx,dy);
             if(result==-2)throw new IllegalStateException("Frame Warp queue unavailable");
             sh.value+=2;
@@ -272,10 +340,10 @@ public final class Warp {
             if(result<0)throw new IllegalStateException("MFG runtime could not evaluate");
             if(result==1){
                 if(generating&&(dx!=0||dy!=0)&&turn(matrix,dx,dy,FrameHistory.transform))FrameHistory.applied();
-                if(first||warps==1||warps%1000==0)LOG.info("MFG-VK NGX 15 evaluated {}. Yaw={} pitch={} focused={} eligible={}",warps+1,dx,dy,focus,eligible);
+                if(first||ngxFrames==1||ngxFrames%1000==0)LOG.info("MFG-VK NGX 15 evaluated {}. Yaw={} pitch={} focused={} eligible={}",ngxFrames+1,dx,dy,focus,eligible);
                 if(first)notice=true;
                 if(dx!=0||dy!=0)mouseFrames++;
-                warps++;first=false;
+                warps++;ngxFrames++;first=false;
             }
         } catch(Throwable ex){
             disabled=true; status(Minecraft.getInstance(),"ERROR"); LOG.error("MFG-VK stopped for this session. Keeping vanilla presentation",ex);

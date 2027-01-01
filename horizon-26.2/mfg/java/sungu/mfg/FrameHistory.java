@@ -54,7 +54,7 @@ final class FrameHistory {
                 resources.destroy();
                 throw new IllegalStateException("Frame Warp guide initialization",ex);
             }
-            LOG.info("MFG-VK reprojection ready for DLSS-G guides {}x{}",depth.width,depth.height);
+            LOG.info("MFG-VK reprojection ready for DLSS-G guides {}x{}, direct={}",depth.width,depth.height,pass.pushDescriptors!=0);
         }
     }
     static void applied(){
@@ -65,14 +65,14 @@ final class FrameHistory {
         forward.set(transform,16);
         moved=true;
     }
-    static void tag(Args args) {
+    static void tag(Args args,RtImage z,RtImage mv) {
         if(pass==null||recorded)return;
         boolean reset=args.get(23);
         boolean consecutive=lastSubmit+1==tick && !reset;
         if(!consecutive){previous.identity();prevMoved=false;}
         if(!moved&&!prevMoved)return;
         RtImage depth=args.get(6), motion=args.get(7);
-        if(depth.width!=pass.width||depth.height!=pass.height||motion.width!=pass.width||motion.height!=pass.height){
+        if(depth.width!=pass.width||depth.height!=pass.height||motion.width!=pass.width||motion.height!=pass.height||!pass.compatible(z,mv,depth,motion)){
             args.set(23,true);
             previous.identity();prevMoved=false;lastSubmit=-1;
             return;
@@ -88,7 +88,7 @@ final class FrameHistory {
         backward.transpose(scratch).get(push,0);
         previous.transpose(scratch).get(push,16);
         long address=args.get(0);
-        pass.record(new VkCommandBuffer(address,pass.vk),depth,motion,push);
+        pass.record(new VkCommandBuffer(address,pass.vk),depth,motion,push,z,mv);
         recorded=true;
     }
     static void submitted(boolean accepted){

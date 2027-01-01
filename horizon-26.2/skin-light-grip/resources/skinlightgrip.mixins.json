@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "package": "local.skinlight.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "ArmorPose",
+    "FreshAnimation",
+    "FreshArm",
+    "LayerAccess",
+    "PlayerLightLayer",
+    "PlayerPose",
+    "StackAccess"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

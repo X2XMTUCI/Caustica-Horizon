@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "caustica_mfg_vk",
-  "version": "1.2.1",
+  "version": "1.2.4",
   "name": "Caustica - MFG Unlock Vulkan Frame Warp",
   "environment": "client",
   "mixins": [

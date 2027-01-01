@@ -1011,7 +1011,7 @@ public final class RtComposite {
         if(bloomPipeline!=null)bloomPipeline.setInput(rrOutput,exposure.image(),wantBloom);
         bloomTargetEnabled=wantBloom;
         displayPipeline.setImages(displayImage.view,rrOutput.view,exposure.image().view,hdrDisplayImage.view,
-                wantBloom?bloomPipeline.outputView():rrOutput.view,gAlbedo.view,skyCoverHistory.view,skyCoverOutput.view);
+                wantBloom?bloomPipeline.outputView():rrOutput.view,gAlbedo.view,skyCoverHistory.view,skyCoverOutput.view,gMotion.view);
     }
 
     /**

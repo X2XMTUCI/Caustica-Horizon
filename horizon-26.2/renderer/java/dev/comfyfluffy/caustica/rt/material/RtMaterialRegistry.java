@@ -131,11 +131,12 @@ public final class RtMaterialRegistry {
         sprites.parallelStream().forEach(sprite -> spriteStats.put(sprite, computeSpriteStats(sprite)));
 
         int profileVariants = SPRITE_PROFILES.length * MODEL_VARIANTS * EMISSION_VARIANTS;
-        List<MaterialHeaderData> headers = new ArrayList<>(3 + profileVariants
-                + sprites.size() * profileVariants);
-        List<RtMaterialDesc> descriptions = new ArrayList<>(headers.size());
-        // Parallel to descriptions: the RIS light collector's per-material emission grid (upstream #23).
-        List<RtEmissionGrid> grids = new ArrayList<>(headers.size());
+        // A glass surface has one roughness/IOR regardless of its underlying block profile.
+        int estimate = 3 + profileVariants + entityResources.size()
+                + sprites.size() * (SPRITE_PROFILES.length + 1) * EMISSION_VARIANTS;
+        List<MaterialHeaderData> headers = new ArrayList<>(estimate);
+        List<RtMaterialDesc> descriptions = new ArrayList<>(estimate);
+        List<RtEmissionGrid> grids = new ArrayList<>(estimate);
         add(headers, descriptions, grids, compileDesc(MODEL_OPAQUE, 0, RtMaterials.Profile.DEFAULT,
                 false, true, RtMaterialDesc.EmissionSummary.NONE), transparentWhiteAverage(), fallbackEntry, null);
         int[] fallbackVariants = new int[profileVariants];
@@ -211,8 +212,8 @@ public final class RtMaterialRegistry {
                         if (spriteWide != null) {
                             desc = spriteWide.rule.apply(desc, entry.overrideEmissionSummary());
                         }
-                        variants[index(profile, glass, emitting)] = headers.size();
-                        add(headers, descriptions, grids, desc, stats.average(), entry, stats.albedoGrid());
+                        variants[index(profile, glass, emitting)] = addVariant(headers, descriptions, grids,
+                                firstHeader, desc, stats, entry);
                     }
                 }
             }
@@ -229,8 +230,8 @@ public final class RtMaterialRegistry {
                                     features, profile, emitting, false,
                                     variantSummary(features, emitting, entry, stats.uniformSummary()));
                             RtMaterialDesc desc = compiled.rule.apply(base, entry.overrideEmissionSummary());
-                            overrideVariants[index(profile, glass, emitting)] = headers.size();
-                            add(headers, descriptions, grids, desc, stats.average(), entry, stats.albedoGrid());
+                            overrideVariants[index(profile, glass, emitting)] = addVariant(headers, descriptions, grids,
+                                    firstHeader, desc, stats, entry);
                         }
                     }
                 }
@@ -352,8 +353,8 @@ public final class RtMaterialRegistry {
                 animatedShown[i] = frame;
                 RtBlockMaterials.Entry entry = animated.frames()[frame];
                 for (int id = animated.start(); id < animated.end(); id++) {
-                    ByteBuffer header = MemoryUtil.memByteBuffer(current.mapped + (long) id * MaterialHeaderData.BYTE_SIZE,
-                            MaterialHeaderData.BYTE_SIZE).order(ByteOrder.nativeOrder());
+                    long offset = current.mapped + (long) id * MaterialHeaderData.BYTE_SIZE;
+                    ByteBuffer header = MemoryUtil.memByteBuffer(offset, MaterialHeaderData.BYTE_SIZE).order(ByteOrder.nativeOrder());
                     header.putInt(8, entry.pageIndex());
                     header.putFloat(16, entry.materialU()).putFloat(20, entry.materialV())
                             .putFloat(24, entry.materialDu()).putFloat(28, entry.materialDv());
@@ -646,6 +647,19 @@ public final class RtMaterialRegistry {
         return new RtMaterialDesc(MODEL_OPAQUE, source, features, RtMaterials.ENTITY_ROUGH, 0.0f,
                 1.0f, 0.0f, emissionSource, emissionSource == RtMaterialDesc.EmissionSource.NONE ? 0.0f : 1.0f,
                 emissionSummary);
+    }
+
+    // Only records of this exact sprite share atlas coordinates, emission grids and animation.
+    // Keep its complete variant lookup, while storing identical payloads only once.
+    private static int addVariant(List<MaterialHeaderData> headers, List<RtMaterialDesc> descriptions,
+                                  List<RtEmissionGrid> grids, int firstHeader, RtMaterialDesc desc,
+                                  SpriteStats stats, RtBlockMaterials.Entry entry) {
+        int end = headers.size();
+        for (int id = firstHeader; id < end; id++) {
+            if (desc.equals(descriptions.get(id))) return id;
+        }
+        add(headers, descriptions, grids, desc, stats.average(), entry, stats.albedoGrid());
+        return end;
     }
 
     private static void add(List<MaterialHeaderData> headers, List<RtMaterialDesc> descriptions,

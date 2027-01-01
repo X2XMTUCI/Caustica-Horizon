@@ -11,14 +11,16 @@ import static sungu.mfg.Warp.check;
 // Scratch images stay on the graphics queue so descriptors are immutable for their lifetime.
 final class GuidePass {
     final int width,height;
+    final long pushDescriptors;
     final VkDevice vk;
     final RtImage[] buffers=new RtImage[4];
     long layout,pool,set,pipelineLayout,pipeline;
     GuidePass(RtContext ctx,int w,int h) {
         this.width=w; this.height=h; this.vk=ctx.vk();
+        this.pushDescriptors=Boolean.getBoolean("caustica.mfg.copyGuides")?0:vkGetDeviceProcAddr(vk,"vkCmdPushDescriptorSetKHR");
     }
     void create(RtContext ctx) throws Exception {
-        try(var s=MemoryStack.stackPush();var stream=GuidePass.class.getResourceAsStream("/native/guides.spv")){
+        try(var s=MemoryStack.stackPush();var stream=GuidePass.class.getResourceAsStream(pushDescriptors!=0?"/native/ngx_guides.spv":"/native/guides.spv")){
             byte[] binary=stream.readAllBytes();
             var out=s.mallocLong(1);
             var shader=VkShaderModuleCreateInfo.calloc(s).sType$Default().pCode(s.malloc(binary.length).put(binary).flip());
@@ -29,9 +31,11 @@ final class GuidePass {
                 bindings.get(i).binding(i).descriptorCount(1).descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).stageFlags(VK_SHADER_STAGE_COMPUTE_BIT);
 
             }
-            check(vkCreateDescriptorSetLayout(vk,VkDescriptorSetLayoutCreateInfo.calloc(s).sType$Default().pBindings(bindings),null,out),"turn descriptors");layout=out.get(0);
+            check(vkCreateDescriptorSetLayout(vk,VkDescriptorSetLayoutCreateInfo.calloc(s).sType$Default().flags(pushDescriptors!=0?org.lwjgl.vulkan.KHRPushDescriptor.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR:0).pBindings(bindings),null,out),"turn descriptors");layout=out.get(0);
+            if(pushDescriptors==0){
             check(vkCreateDescriptorPool(vk,VkDescriptorPoolCreateInfo.calloc(s).sType$Default().maxSets(1).pPoolSizes(sizes),null,out),"turn pool");pool=out.get(0);
             check(vkAllocateDescriptorSets(vk,VkDescriptorSetAllocateInfo.calloc(s).sType$Default().descriptorPool(pool).pSetLayouts(s.longs(layout)),out),"turn set");set=out.get(0);
+            }
             var pc=VkPushConstantRange.calloc(1,s).stageFlags(VK_SHADER_STAGE_COMPUTE_BIT).size(128);
             check(vkCreatePipelineLayout(vk,VkPipelineLayoutCreateInfo.calloc(s).sType$Default().pSetLayouts(s.longs(layout)).pPushConstantRanges(pc),null,out),"turn layout");pipelineLayout=out.get(0);
             check(vkCreateShaderModule(vk,shader,null,out),"turn shader");
@@ -41,6 +45,7 @@ final class GuidePass {
                 var ci=VkComputePipelineCreateInfo.calloc(1,s).sType$Default().stage(stage).layout(pipelineLayout);
                 check(vkCreateComputePipelines(vk,0,ci,null,out),"turn pipeline");pipeline=out.get(0);
             }finally{vkDestroyShaderModule(vk,module,null);}
+            if(pushDescriptors!=0)return;
             var writes=VkWriteDescriptorSet.calloc(4,s);
             for(int i=0;i<4;i++){
                 buffers[i]=ctx.createStorageImage(width,height,(i&1)==0?VK_FORMAT_R32_SFLOAT:VK_FORMAT_R16G16_SFLOAT,"MFG warp guide "+i);
@@ -54,9 +59,37 @@ final class GuidePass {
         b.get(0).srcAccessMask(read).dstAccessMask(write);
         vkCmdPipelineBarrier(cmd,from,to,0,b,null,null);
     }
-    void record(VkCommandBuffer cmd,RtImage depth,RtImage motion,float[] matrix){
+    // The slot already exists and remains valid through present. Read the
+    // renderer's original images and reproject straight into that slot. Using
+    // push descriptors avoids rewriting a set that might still be on the GPU.
+    boolean compatible(RtImage z,RtImage mv,RtImage depth,RtImage motion){
+        if(pushDescriptors==0)return true;
+        return z!=null && mv!=null && z.width==width && z.height==height &&
+            mv.width==width && mv.height==height && z.format==VK_FORMAT_R32_SFLOAT &&
+            mv.format==VK_FORMAT_R16G16_SFLOAT && z.image!=depth.image && mv.image!=motion.image &&
+            (z.usage&mv.usage&depth.usage&motion.usage&VK_IMAGE_USAGE_STORAGE_BIT)!=0;
+    }
+    void record(VkCommandBuffer cmd,RtImage depth,RtImage motion,float[] matrix,RtImage z,RtImage mv){
         try(var s=MemoryStack.stackPush()) {
 
+            if(pushDescriptors!=0){
+                var b=VkMemoryBarrier.calloc(1,s).sType$Default();
+                int rw=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+                barrier(cmd,b,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,rw,
+                        VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+                var writes=VkWriteDescriptorSet.calloc(4,s);
+                for(int i=0;i<4;i++){
+                    long view=switch(i){case 0->z.view;case 1->mv.view;case 2->depth.view;default->motion.view;};
+                    var info=VkDescriptorImageInfo.calloc(1,s).imageLayout(VK_IMAGE_LAYOUT_GENERAL).imageView(view);
+                    writes.get(i).sType$Default().dstBinding(i).descriptorType(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).descriptorCount(1).pImageInfo(info);
+                }
+                vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+                org.lwjgl.system.JNI.callPJPV(cmd.address(),VK_PIPELINE_BIND_POINT_COMPUTE,pipelineLayout,0,4,writes.address(),pushDescriptors);
+                vkCmdPushConstants(cmd,pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,s.mallocFloat(32).put(matrix).flip());
+                vkCmdDispatch(cmd,(width+15)/16,(height+15)/16,1);
+                barrier(cmd,b,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_ACCESS_SHADER_WRITE_BIT,rw);
+                return;
+            }
             var copy=VkImageCopy.calloc(1,s);
             copy.get(0).srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1);
             copy.get(0).dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT).layerCount(1);

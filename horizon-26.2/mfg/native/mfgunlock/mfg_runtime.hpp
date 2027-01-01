@@ -168,6 +168,8 @@ class Host {
   }
 
   State state() const { return state_; }
+  std::wstring VkRuntimeCopy() const { return OwnCopy(); }
+  const std::wstring& VkShim() const { return shim_; }
   bool located() const { return located_; }
   const std::wstring& path() const { return path_; }
   const std::string& version() const { return version_; }

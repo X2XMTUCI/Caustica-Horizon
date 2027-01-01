@@ -547,5 +547,9 @@
   "caustica.enhanced.glassCaustics": "Glass Caustics",
   "caustica.enhanced.glassCaustics.tooltip": "Project refracted light and stained glass onto nearby blocks. Requires Refraction.",
   "caustica.enhanced.reflectiveCaustics": "Reflected Caustics",
-  "caustica.enhanced.reflectiveCaustics.tooltip": "Focus sky light, lamps and held lights reflected by metals and glossy PBR surfaces. Independent of water caustics."
+  "caustica.enhanced.reflectiveCaustics.tooltip": "Focus sky light, lamps and held lights reflected by metals and glossy PBR surfaces. Independent of water caustics.",
+  "caustica.enhanced.motionBlur": "Motion Blur",
+  "caustica.enhanced.motionBlur.tooltip": "Blur moving scenery and objects before the HUD is drawn.",
+  "caustica.enhanced.param.motionBlurStrength": "Motion Blur Strength",
+  "caustica.enhanced.param.motionBlurStrength.tooltip": "Fraction of the last frame interval used for blur. Zero keeps the image sharp."
 }

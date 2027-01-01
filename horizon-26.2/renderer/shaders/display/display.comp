@@ -1,0 +1,524 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, set = 0, rgba8) uniform writeonly image2D outputImage; // LDR world target image
+layout(binding = 1, set = 0, rgba16f) uniform readonly image2D rtImage; // HDR RT radiance
+layout(binding = 2, set = 0, r32f) uniform readonly image2D exposureImage; // 1x1 linear exposure scale
+layout(binding = 3, set = 0, rgba16f) uniform writeonly image2D hdrImage; // PQ-encoded ([0,1], ST.2084) HDR display
+
+layout(binding = 4, set = 0) uniform sampler2D bloomImage;
+
+// HDR display parameters. hdrEnabled gates the parallel PQ write; the SDR AgX path always runs because
+// vanilla main-target presentation still consumes LDR.
+layout(push_constant) uniform Push {
+    int hdrEnabled;        // 0 = SDR only, 1 = also write the PQ HDR image
+    float paperWhiteNits;  // absolute nits SDR paper white maps to
+    float headroom;        // highlight headroom above paper white (peakNits / paperWhiteNits, >= 1)
+    int itrpLook;          // 0 = official AgX mapping, 1 = ITRP-PTGI 0.8.31 curve
+    vec4 grade0; // brightness, linear contrast, saturation, temperature
+    vec4 grade1; // display gamma, shadow lift, highlight softness, ITRP scene-linear bloom mix
+    float detailSharpen; // ITRP DETAIL_SHARPEN_AMOUNT (0 = off; overworld ITRP look only)
+    int aces2;           // 1 = ACES 2.0 view transform (Caustica look), 0 = legacy AgX; ignored when itrpLook
+    float lutSize;       // toneLut texels per axis
+    float lookLutSize;   // lookLut texels per axis
+    mat4 invViewProj;    // jitter-free camera-relative inverse view-projection (same as world.rgen)
+    vec4 skyAxis;        // x star density, yz celestial rotation axis (x axis component is zero), w rotation angle (the star field's wheel)
+    vec4 night;          // x night strength (0 = off), y time (s), z rain, w Milky Way texture ready
+    mat4 prevViewProj;   // previous frame's camera-relative view-projection, for sky-mask reprojection
+    vec4 itrpExtra;      // x ITRP tone curve (0 = PTGI SEUS, 1 = Alpha GT), y ITRP Alpha vignette falloff (0 = PTGI vignette)
+} pc;
+
+// Night sky at full output resolution. The RT guide's alpha marks a camera ray that reached the sky
+// with -(cloud transmittance); the Milky Way texture and the point stars are drawn only there.
+layout(binding = 5, set = 0, rgba16f) uniform readonly image2D guideImage; // render-res albedo guide
+layout(binding = 6) uniform sampler2D milkyWay;                            // NightSkyTexture, equirect
+const float MILKY_WAY_PEAK = 3.0;
+layout(binding = 7, set = 0, r32f) uniform readonly image2D coverHistory;  // last frame's stable sky mask
+layout(binding = 8, set = 0, r32f) uniform writeonly image2D coverOutput;  // copied to history after dispatch
+// Upstream Caustica #35 baked LUTs (tools/bake_display_lut.py): ACES 2.0 SDR 100-nit Rec.709 output transform
+// (sRGB-encoded output) and the default look's scene-referred LMT. Both take ACEScg through a log2 shaper.
+layout(binding = 9) uniform sampler3D toneLut;
+layout(binding = 10) uniform sampler3D lookLut;
+
+float skyCoverage(ivec2 pix, ivec2 size) {
+    ivec2 gs = imageSize(guideImage);
+    vec2 gp = (vec2(pix) + 0.5) / vec2(size) * vec2(gs) - 0.5;
+    ivec2 g0 = ivec2(floor(gp));
+    vec2 f = gp - vec2(g0);
+    float sum = 0.0;
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        float a = imageLoad(guideImage, clamp(g0 + ivec2(i, j), ivec2(0), gs - 1)).a;
+        float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+        sum += w * max(-a, 0.0);   // geometry (a >= 0) contributes nothing: soft, correct silhouettes
+    }
+    return sum;
+}
+
+vec3 viewDir(vec2 uv) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 n = pc.invViewProj * vec4(ndc, 1.0, 1.0);
+    vec4 f = pc.invViewProj * vec4(ndc, 0.0, 1.0);
+    return normalize(f.xyz / f.w - n.xyz / n.w);
+}
+
+// The raw mask comes from the render-res, DLSS-jittered guide, and the night sky dims what it covers by up
+// to 72%, so each jitter step flipped silhouette pixels between dimmed and undimmed: a hard flicker along
+// every tree line against the night sky (the End and daytime have no such mask, hence no flicker). Resolve
+// it the way TAA resolves an edge: reproject history along the view direction (the sky is at infinity),
+// clamp to the guide's neighbourhood so nothing ghosts, and blend the new sample in slowly. Flat sky and
+// flat terrain have an empty clamp range and skip all of this.
+float stableSkyCoverage(ivec2 pix, ivec2 size, vec2 uv) {
+    float raw = skyCoverage(pix, size);
+    ivec2 gs = imageSize(guideImage);
+    ivec2 centre = ivec2(floor(uv * vec2(gs)));
+    float lo = 1e9, hi = -1e9;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        float c = max(-imageLoad(guideImage, clamp(centre + ivec2(i, j), ivec2(0), gs - 1)).a, 0.0);
+        lo = min(lo, c); hi = max(hi, c);
+    }
+    if (hi - lo < 1e-3) return raw;
+    vec4 clip = pc.prevViewProj * vec4(viewDir(uv), 0.0);
+    if (clip.w <= 0.0) return raw;
+    vec2 hp = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size) - 0.5;
+    ivec2 h0 = ivec2(floor(hp));
+    if (any(lessThan(h0, ivec2(0))) || any(greaterThanEqual(h0 + 1, size))) return raw;
+    vec2 f = hp - vec2(h0);
+    float history = mix(mix(imageLoad(coverHistory, h0).r, imageLoad(coverHistory, h0 + ivec2(1, 0)).r, f.x),
+                        mix(imageLoad(coverHistory, h0 + ivec2(0, 1)).r, imageLoad(coverHistory, h0 + ivec2(1, 1)).r, f.x), f.y);
+    if (isnan(history) || isinf(history)) return raw; // the image starts uninitialized
+    return mix(clamp(history, lo, hi), raw, 0.06);
+}
+
+vec3 rotateSky(vec3 v) { // inverse of the star wheel, as world.rmiss stars()
+    vec3 k = normalize(vec3(0.0, pc.skyAxis.yz));
+    float c = cos(-pc.skyAxis.w), s = sin(-pc.skyAxis.w);
+    return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c);
+}
+
+float nightHash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+
+vec3 blackbody(float t) { // compact fit, 3000..12000 K, normalised to unit max
+    t /= 100.0;
+    float r = t <= 66.0 ? 1.0 : clamp(1.29293618 * pow(t - 60.0, -0.1332047592), 0.0, 1.0);
+    float g = t <= 66.0 ? clamp(0.39008158 * log(t) - 0.63184144, 0.0, 1.0) : clamp(1.12989086 * pow(t - 60.0, -0.0755148492), 0.0, 1.0);
+    float b = t >= 66.0 ? 1.0 : (t <= 19.0 ? 0.0 : clamp(0.54320679 * log(t - 10.0) - 1.19625409, 0.0, 1.0));
+    return vec3(r, g, b);
+}
+
+// Crisp point stars: cube-face cells, power-law brightness, colour temperature, denser in the band,
+// a gaussian sized to the output pixel so stars stay round and stable at any resolution.
+vec3 pointStars(vec3 s, float pixelAngle, float band, float time, float elevation) {
+    if (pc.skyAxis.x <= 0.0) return vec3(0.0);
+    vec3 a = abs(s); vec2 uv; float face;
+    if (a.x >= a.y && a.x >= a.z) { uv = s.yz / a.x; face = s.x > 0.0 ? 0.0 : 1.0; }
+    else if (a.y >= a.z)          { uv = s.xz / a.y; face = s.y > 0.0 ? 2.0 : 3.0; }
+    else                          { uv = s.xy / a.z; face = s.z > 0.0 ? 4.0 : 5.0; }
+    const float CELLS = 220.0;
+    vec2 g = uv * CELLS;
+    vec3 total = vec3(0.0);
+    vec2 base = floor(g - 0.5);
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        vec3 id = vec3(base + vec2(i, j), face);
+        float pick = nightHash(id);
+        float density = (0.08 + 0.25 * band) * pc.skyAxis.x;
+        if (pick > density) continue;
+        vec2 centre = id.xy + 0.15 + 0.7 * vec2(nightHash(id + 11.0), nightHash(id + 23.0));
+        float d = length(g - centre) / CELLS * 2.0;             // ~ angular distance (radians)
+        float sigma = max(pixelAngle * 0.65, 1.2e-4);
+        float mag = nightHash(id + 37.0);
+        float lum = 0.05 + 2.6 * pow(mag, 7.0);                 // a few bright stars among many faint ones
+        // Scintillation: every star twinkles, more strongly through the thicker air near the horizon.
+        float twinkle = 1.0 + (0.35 + 0.45 * (1.0 - smoothstep(0.05, 0.4, elevation)))
+                * sin(time * (2.0 + 5.0 * nightHash(id + 3.0)) + pick * 50.0);
+        vec3 tint = blackbody(mix(3500.0, 12000.0, pow(nightHash(id + 5.0), 0.7)));
+        float s2 = 2.0 * sigma * sigma;
+        // Bright stars get a soft glow around the point so they read at a glance.
+        total += tint * lum * twinkle * (exp(-d * d / s2) + 0.06 * smoothstep(0.8, 2.0, lum) * exp(-d * d / (s2 * 16.0)));
+    }
+    return total;
+}
+
+// Meteors in the world frame: two independent streams, each with a chance of one streak per 3-second
+// slot, crossing 10-20 degrees with a cooling tail, drawn as a line one output pixel wide.
+vec3 meteors(vec3 d, float time, float pixelAngle) {
+    vec3 total = vec3(0.0);
+    for (int k = 0; k < 2; k++) {
+        float slot = floor(time / 3.0 + 0.5 * float(k));
+        float seed = slot + 97.0 * float(k);
+        if (nightHash(vec3(seed, 1.7, 9.2)) > 0.55) continue;
+        float dur = 0.6 + 0.6 * nightHash(vec3(seed, 5.5, 2.1));
+        float age = time - (slot - 0.5 * float(k)) * 3.0 - 2.0 * nightHash(vec3(seed, 4.1, 2.3));
+        if (age < 0.0 || age > dur) continue;
+        float az = nightHash(vec3(seed, 7.7, 1.1)) * 6.2831853, el = 0.35 + 0.8 * nightHash(vec3(seed, 2.2, 8.8));
+        vec3 start = vec3(cos(az) * cos(el), sin(el), sin(az) * cos(el));
+        vec3 side = normalize(cross(start, vec3(0.0, 1.0, 0.0)));
+        vec3 travel = normalize(mix(side * (nightHash(vec3(seed, 6.6, 6.6)) > 0.5 ? 1.0 : -1.0), vec3(0.0, -1.0, 0.0), 0.4));
+        float len = 0.18 + 0.17 * nightHash(vec3(seed, 9.1, 3.7));
+        vec3 head = normalize(start + travel * (len * age / dur));
+        vec3 rel = d - head;
+        float along = dot(rel, -travel);                     // > 0 behind the head
+        if (along < -0.01 || along > 0.12) continue;
+        vec3 perp = rel + travel * along;
+        float across = length(perp);
+        float w = max(pixelAngle * 0.7, 2.5e-4);
+        float tail = exp(-max(along, 0.0) * 30.0) * exp(-across * across / (2.0 * w * w));
+        float headGlow = exp(-dot(rel, rel) / (2.0 * w * w * 6.0));
+        float life = smoothstep(0.0, 0.1, age) * smoothstep(dur, dur * 0.6, age);
+        vec3 hue = mix(vec3(0.75, 1.0, 0.85), vec3(1.0, 0.85, 0.6), nightHash(vec3(seed, 3.3, 3.3)));
+        vec3 tailCol = mix(hue, vec3(1.0, 0.55, 0.3), clamp(along * 12.0, 0.0, 1.0));
+        total += (tailCol * tail + vec3(1.0) * headGlow * 1.5) * life;
+    }
+    return total;
+}
+
+vec3 nightSky(ivec2 pix, ivec2 size, float cover) {
+    if (pc.night.x <= 0.0 || cover <= 0.0) return vec3(0.0);
+    vec2 uv = (vec2(pix) + 0.5) / vec2(size);
+    vec3 d = viewDir(uv);
+    if (d.y <= 0.0) return vec3(0.0);
+    float pixelAngle = length(viewDir(uv + vec2(1.0, 0.0) / vec2(size)) - d);
+    vec3 s = rotateSky(d);
+    // Thin atmosphere near the horizon, rain hiding the sky.
+    float atmosphere = smoothstep(0.0, 0.18, d.y) * exp(-0.06 / max(d.y, 0.03));
+    float clear = cover * (1.0 - clamp(pc.night.z, 0.0, 1.0)) * atmosphere;
+    vec3 galaxy = vec3(0.0);
+    float band = 0.0;
+    if (pc.night.w > 0.0) {
+        float u = atan(s.z, s.x) / 6.2831853 + 0.5, v = acos(clamp(s.y, -1.0, 1.0)) / 3.1415927;
+        float lod = log2(max(pixelAngle * 4096.0 / 6.2831853, 1.0));
+        vec3 t = textureLod(milkyWay, vec2(u, v * (2.0 / 3.0)), lod).rgb; // top 2/3: Milky Way, below: moon map
+        galaxy = pow(t, vec3(2.2)) * MILKY_WAY_PEAK;
+        band = clamp(dot(galaxy, vec3(0.3)) * 2.0, 0.0, 1.0);
+    }
+    vec3 stars = pointStars(s, pixelAngle, band, pc.night.y, d.y);
+    return (galaxy * 0.10 + stars * 0.13 + meteors(d, pc.night.y, pixelAngle) * 0.5) * pc.night.x * clear;
+}
+
+
+// Tonemap seam: map HDR RT radiance to displayable LDR before copying back to the main target.
+// The path tracer emits true HDR radiance, so exposure is applied from the compositor-owned 1x1 image
+// before the AgX view transform. DLSS-RR still consumes HDR pre-tonemap.
+
+const mat3 AGX_INSET = mat3(
+    0.842479062253094, 0.042328242261012, 0.042375654905705,
+    0.078433599999999, 0.878468636469772, 0.078433600000000,
+    0.079223745147764, 0.079166127460543, 0.879142973793104
+);
+
+const mat3 AGX_OUTSET = mat3(
+    1.196879005120170, -0.052896851757456, -0.052971635514443,
+    -0.098020881140137, 1.151903129904170, -0.098043450117124,
+    -0.099029744079720, -0.098961176844843, 1.151073672641160
+);
+
+const float AGX_MIN_EV = -12.47393;
+const float AGX_MAX_EV = 4.026069;
+
+vec3 agxDefaultContrast(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+vec3 applyLook(vec3 color) {
+    const float contrast = 1.04;   // try 1.15, 1.25, 1.4
+    const float saturation = 1.05; // try 1.05-1.15 if AgX feels grey
+
+    color = clamp((color - 0.5) * contrast + 0.5, 0.0, 1.0);
+
+    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    color = mix(vec3(luma), color, saturation);
+
+    return color;
+}
+
+vec3 agx(vec3 color) {
+    color = AGX_INSET * max(color, vec3(0.0));
+    color = clamp(log2(max(color, vec3(1.0e-10))), AGX_MIN_EV, AGX_MAX_EV);
+    color = (color - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV);
+    color = agxDefaultContrast(color);
+    // color = applyLook(color);
+    color = AGX_OUTSET * color;
+    return clamp(color, 0.0, 1.0);
+}
+
+// ACES 2.0. The shaper range MUST match SHAPER_LO/HI_STOPS of the baked LUTs (RtToneLut rejects others).
+const float LUT_SHAPER_LO = -12.0;
+const float LUT_SHAPER_HI = 12.0;
+// The path tracer works in linear Rec.709/sRGB primaries (D65); the LUTs expect ACEScg (AP1, D60).
+// Rec.709 -> AP1 with Bradford adaptation (OCIO "Linear Rec.709 (sRGB)" -> "ACEScg"), column-major.
+const mat3 REC709_TO_AP1 = mat3(
+    0.61309732, 0.07019422, 0.02061560,
+    0.33952285, 0.91635557, 0.10956983,
+    0.04737928, 0.01345021, 0.86981457
+);
+vec3 shaperEncode(vec3 c) { return clamp((log2(max(c, vec3(1.0e-6))) - LUT_SHAPER_LO) / (LUT_SHAPER_HI - LUT_SHAPER_LO), 0.0, 1.0); }
+vec3 shaperDecode(vec3 s) { return exp2(mix(vec3(LUT_SHAPER_LO), vec3(LUT_SHAPER_HI), clamp(s, 0.0, 1.0))); }
+// Edge-aligned LUT: texel 0 centre = 0.0, texel N-1 centre = 1.0.
+vec3 lutCoord(vec3 uvw, float n) { return uvw * ((n - 1.0) / n) + 0.5 / n; }
+vec3 aces2(vec3 exposedRec709) {
+    vec3 ap1 = REC709_TO_AP1 * max(exposedRec709, vec3(0.0));
+    ap1 = shaperDecode(textureLod(lookLut, lutCoord(shaperEncode(ap1), pc.lookLutSize), 0.0).rgb);
+    return clamp(textureLod(toneLut, lutCoord(shaperEncode(ap1), pc.lutSize), 0.0).rgb, 0.0, 1.0);
+}
+
+// ITRP-PTGI 0.8.31 default view transform, reimplemented from the curve shape and the pack's own default
+// constants rather than copied from its GLSL: the look is a Lottes cone-overlap curve with
+// TONE_CURVE_POWER 2.5 (doubled to 5.0 inside), GAMMA 2.2, cone overlaps RG 0.02 / RB 0.002 / GB 0.008 and
+// neutral output gains. The pack keeps its highlight soft-knee disabled by default, so that stage
+// is omitted here. Input is scene-linear radiance times exposure; the final 1/GAMMA step means this curve
+// already emits display-encoded values, so nothing may gamma-encode them again.
+const float ITRP_TONE_POW = 5.0;   // TONE_CURVE_POWER * 2.0
+const float ITRP_GAMMA = 2.2;
+const float ITRP_RG = 0.02;
+const float ITRP_RB = 0.002;
+const float ITRP_GB = 0.008;
+
+vec3 itrpTonemap(vec3 color) {
+    const mat3 coneFwd = mat3(
+        1.0,     ITRP_RG, ITRP_RB,
+        ITRP_RG, 1.0,     ITRP_GB,
+        ITRP_RB, ITRP_RG, 1.0);
+    const mat3 coneInv = mat3(
+        1.0 + ITRP_RG + ITRP_RB, -ITRP_RG,                -ITRP_RB,
+        -ITRP_RG,                1.0 + ITRP_RG + ITRP_GB, -ITRP_GB,
+        -ITRP_RB,                -ITRP_RG,                1.0 + ITRP_RB + ITRP_RG);
+
+    color = coneFwd * max(color, vec3(0.0));
+    // Algebraically identical shoulder, bounded before exponentiation to prevent inf/inf fireflies.
+    vec3 low = pow(min(color, vec3(1.0)), vec3(ITRP_TONE_POW));
+    vec3 high = pow(1.0 / max(color, vec3(1.0)), vec3(ITRP_TONE_POW));
+    color = mix(low / (1.0 + low), 1.0 / (1.0 + high), greaterThan(color, vec3(1.0)));
+    color = pow(color, vec3(1.0 / (ITRP_GAMMA * ITRP_TONE_POW)));
+    color = coneInv * color;
+    return clamp(color, 0.0, 1.0);
+}
+
+float itrpVignette(vec2 uv) {
+    if (pc.itrpExtra.y > 0.0) {
+        // ITRP Alpha Vignette (roundness 0): 1 / (1 + r^2 f^2)^2 over [-1,1]^2 screen coordinates. Normalised by
+        // the PTGI 1.26 gain applied by the caller so the image centre keeps unit gain.
+        vec2 a = uv * 2.0 - 1.0;
+        float rf = dot(a, a) * pc.itrpExtra.y * pc.itrpExtra.y + 1.0;
+        return 1.0 / (1.26 * rf * rf);
+    }
+    return 1.0 - length(uv - vec2(0.5)) / 1.5142;
+}
+
+// ITRP Alpha 0.8.x 'GT' (Gran Turismo / Uchimura) operator with the pack's constants and its 0.6x pre-scale and
+// 0.9 pre-gamma, reimplemented from the published curve (P 1, a 1, m 0.22, l 0.4, c 1.33, b 0). Emits sRGB.
+vec3 linearToSrgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+vec3 itrpGt(vec3 color) {
+    color = pow(max(color, vec3(0.0)) * 0.6, vec3(0.9));
+    const float P = 1.0, a = 1.0, m = 0.22, l = 0.4, c = 1.33, b = 0.0;
+    const float l0 = ((P - m) * l) / a;
+    vec3 L = (m - a * m) + a * color;
+    float T0 = 1.0 / pow(m, c - 1.0) + b;
+    vec3 T = pow(color, vec3(c)) * T0;
+    const float S0 = m + l0;
+    const float S1 = m + a * l0;
+    const float C2 = (a * P) / (P - S1);
+    const float CP = -1.44269502 * C2 / P;
+    vec3 S = P - ((P - S1) / exp2(CP * S0)) * exp2(CP * color);
+    vec3 w0 = 1.0 - smoothstep(0.0, m, color);
+    vec3 w2 = step(vec3(S0), color);
+    vec3 w1 = 1.0 - w0 - w2;
+    return linearToSrgb(T * w0 + L * w1 + S * w2);
+}
+
+bool hasDisplayGrade() {
+    return any(notEqual(pc.grade0,vec4(1.0,1.0,1.0,0.0))) || any(notEqual(pc.grade1.xy,vec2(1.0,0.0)));
+}
+vec3 gradeLinearDisplay(vec3 c) {
+    c=max(c*pc.grade0.x,vec3(0.0));
+    c=max((c-0.18)*pc.grade0.y+0.18,vec3(0.0));
+    float luminance=dot(c,vec3(0.2126,0.7152,0.0722));
+    c=mix(vec3(luminance),c,pc.grade0.z);
+    vec3 tint=exp(vec3(0.1,0.0,-0.1)*pc.grade0.w);
+    c*=tint/dot(tint,vec3(0.2126,0.7152,0.0722));
+    c+=pc.grade1.y*(1.0-smoothstep(0.0,0.25,luminance));
+    return pow(max(c,vec3(0.0)),vec3(1.0/max(pc.grade1.x,0.01)));
+}
+vec3 tonemap(vec3 hdr,float exposure,vec2 uv) {
+    vec3 exposed=max(hdr*exposure,vec3(0.0));
+    if(pc.grade1.z>0.0) {
+        vec3 excess=max(exposed-1.0,vec3(0.0));
+        exposed=min(exposed,vec3(1.0))+excess/(1.0+excess*pc.grade1.z);
+    }
+    vec3 itrpExposed=exposed*(1.26*itrpVignette(uv));
+    vec3 encoded=pc.itrpLook!=0?(pc.itrpExtra.x>0.5?itrpGt(itrpExposed):itrpTonemap(itrpExposed)):(pc.aces2!=0?aces2(exposed):agx(exposed));
+    if(!hasDisplayGrade()) return encoded; // neutral controls preserve the calibrated baseline exactly
+    return pow(clamp(gradeLinearDisplay(pow(max(encoded,vec3(0.0)),vec3(2.2))),0.0,1.0),vec3(1.0/2.2));
+}
+
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+
+float pqEncode(float nits) {
+    float y = pow(max(nits, 0.0) / 10000.0, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+
+// VK_COLOR_SPACE_HDR10_ST2084_EXT mandates BT.2020 primaries as its container gamut (not just the ST.2084
+// transfer function) — but every color we compute (textures, tonemap) is authored/blended in BT.709/sRGB
+// primaries. Feeding BT.709 numbers straight into a BT.2020-tagged buffer makes the display read them as
+// (more saturated) BT.2020 coordinates, oversaturating everything. This matrix converts linear-light
+// BT.709 -> BT.2020 right before the PQ encode, which is the container's actual gamut. (ITU-R BT.2087.)
+const mat3 BT709_TO_BT2020 = mat3(
+    0.6274039, 0.0690973, 0.0163916,
+    0.3292830, 0.9195406, 0.0880132,
+    0.0433131, 0.0113612, 0.8955953
+);
+
+// HDR display mapping: map exposed scene-linear radiance to absolute nits, then PQ-encode (ST.2084) for
+// direct presentation to a PQ/HDR10 swapchain. SDR-range values (<= 1.0 after exposure) stay identity so
+// paper white lands exactly at paperWhiteNits. Highlights above 1.0 roll off smoothly and asymptote to
+// `headroom`, i.e. the brightest pixels approach peakNits. No SDR clamp here — that is the point.
+vec3 tonemapHdr(vec3 hdr, float exposure, vec2 uv) {
+    if (pc.itrpLook != 0) {
+        // ITRP's reference curve produces gamma-2.2 SDR. Decode it once before the linear BT.2020/PQ leg.
+        vec3 linear709 = pow(tonemap(hdr, exposure, uv), vec3(ITRP_GAMMA));
+        vec3 nits = (BT709_TO_BT2020 * linear709) * pc.paperWhiteNits;
+        return vec3(pqEncode(nits.r), pqEncode(nits.g), pqEncode(nits.b));
+    }
+    vec3 c = max(hdr * exposure, vec3(0.0));
+    if(pc.grade1.z>0.0) {
+        vec3 excess=max(c-1.0,vec3(0.0));
+        c=min(c,vec3(1.0))+excess/(1.0+excess*pc.grade1.z);
+    }
+    vec3 lo = min(c, vec3(1.0));
+    vec3 hi = max(c - vec3(1.0), vec3(0.0));
+    float k = max(pc.headroom - 1.0, 0.0);
+    vec3 rolled = (k > 0.0) ? (k * hi) / (k + hi) : vec3(0.0); // -> k as hi -> inf
+    vec3 paperReferred = lo + rolled;                          // 1.0 == paper white, max -> headroom
+    if(hasDisplayGrade()) paperReferred=gradeLinearDisplay(paperReferred);
+    vec3 nits709 = paperReferred * pc.paperWhiteNits;
+    vec3 nits2020 = BT709_TO_BT2020 * nits709;
+    return vec3(pqEncode(nits2020.r), pqEncode(nits2020.g), pqEncode(nits2020.b));
+}
+
+shared vec3 sRtTile[18][18];
+
+// gMotion is the unjittered current-to-previous offset in render pixels.
+// Use only the resolved colour of the current frame; neither DLSS history nor the HUD is blurred.
+layout(binding = 11, set = 0, rg16f) uniform readonly image2D motionGuide;
+
+vec3 motionFilter(ivec2 pixel, ivec2 extent, vec2 uv, vec3 base, out float amount) {
+    amount = 0.0;
+    float shutter = pc.itrpExtra.z;
+    if (!(shutter > 0.0)) return base;
+    ivec2 dims = imageSize(motionGuide);
+    vec2 scale = vec2(dims) / vec2(extent);
+    ivec2 pos = min(ivec2(uv * vec2(dims)), dims-1);
+    vec2 velocity = imageLoad(motionGuide, pos).xy / scale;
+    float speed2 = dot(velocity, velocity);
+    // Reject invalid projections, cuts, teleports and residual subpixel movement.
+    if (!(speed2 > 1.0 && speed2 < 0.1225 * float(extent.x) * float(extent.x))) return base;
+    float speed = sqrt(speed2);
+    float span = min(speed * shutter, min(float(extent.y) * 0.021, 28.0));
+    if (span <= 1.0) return base;
+    amount = smoothstep(1.0, 3.5, span);
+    vec2 delta = velocity * (span / speed);
+    int radius = span <= 6.0 ? 2 : 4;
+    float invRadius = 0.5 / float(radius);
+    vec3 sum = base;
+    float weights = 1.0;
+    float invTolerance = 1.0 / (6.25 + 0.20 * speed2);
+    for (int i = 1; i <= radius; i++) {
+        float t = float(i) * invRadius;
+        ivec2 offset = ivec2(round(delta * t));
+        for (int side = -1; side <= 1; side += 2) {
+            ivec2 q = pixel + offset * side;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, extent))) continue;
+            // Keep the hand and depth discontinuities from bleeding into the background.
+            ivec2 neighbor = min(ivec2((vec2(q) + 0.5) * scale), dims - 1);
+            vec2 diff = imageLoad(motionGuide, neighbor).xy / scale - velocity;
+            float w = (1.0 - t) * (1.0 - smoothstep(0.08, 1.0, dot(diff, diff) * invTolerance));
+            if (!(w > 0.0)) continue;
+            sum += imageLoad(rtImage, q).rgb * w;
+            weights += w;
+        }
+    }
+    return mix(base, sum / weights, amount);
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputImage);
+    bool sharpenOn = pc.detailSharpen > 0.0;
+    if (sharpenOn) {
+        // Cooperatively cache the 16x16 workgroup + 1px halo so the 3x3 detail-sharpen tent avoids
+        // 8 redundant global imageLoads per pixel (uniform branch: all threads in the workgroup enter).
+        ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 16 - 1;
+        for (uint idx = gl_LocalInvocationIndex; idx < 324u; idx += 256u) {
+            uint ty = idx / 18u;
+            uint tx = idx - ty * 18u;
+            ivec2 coord = clamp(tileOrigin + ivec2(int(tx), int(ty)), ivec2(0), size - 1);
+            sRtTile[ty][tx] = imageLoad(rtImage, coord).rgb;
+        }
+        barrier();
+    }
+    if (pix.x >= size.x || pix.y >= size.y) {
+        return;
+    }
+
+    vec3 rtRgb = sharpenOn
+            ? sRtTile[gl_LocalInvocationID.y + 1u][gl_LocalInvocationID.x + 1u]
+            : imageLoad(rtImage, pix).rgb;
+    float exposure = max(imageLoad(exposureImage, ivec2(0)).r, 0.0);
+    vec2 uv = (vec2(pix) + 0.5) / vec2(size);
+    // Dark-sky site: at night the directly visible sky glow is dimmed so the Milky Way and stars stand
+    // out. Sky pixels only and only the faint glow (the moon and moonlit clouds keep their brightness);
+    // terrain and its lighting are untouched, so night-time visibility stays the same.
+    float blurAmount;
+    vec3 hdr = motionFilter(pix, size, uv, rtRgb, blurAmount);
+    bool hdrModified = blurAmount > 0.0;
+    if (pc.night.x > 0.0) {
+        float cover = stableSkyCoverage(pix, size, uv);
+        imageStore(coverOutput, pix, vec4(cover));
+        if (cover > 0.0) {
+            float glow = dot(rtRgb, vec3(0.2126, 0.7152, 0.0722)) * exposure;
+            float darken = 0.72 * pc.night.x * cover * (1.0 - smoothstep(0.25, 0.9, glow));
+            hdr = hdr * (1.0 - darken) + nightSky(pix, size, cover);
+            hdrModified = true;
+        }
+    }
+    if(pc.itrpLook!=0 && pc.grade1.w>0.0) {
+        hdr=mix(hdr,textureLod(bloomImage,uv,0.0).rgb,clamp(pc.grade1.w,0.0,1.0));
+        hdrModified = true;
+    }
+    vec3 ldr = tonemap(hdr, exposure, uv);
+    if (sharpenOn && blurAmount < 1.0) {
+        // ITRP/PTGI detail sharpen in display space: compare against the 3x3 tent of the neighbours (edges
+        // 1/6, corners 1/12), clamp the difference to +-0.003 and apply it along the colour direction scaled
+        // by sqrt(luminance), so flat areas and the sky stay untouched and only fine texture gains contrast.
+        int lx = int(gl_LocalInvocationID.x) + 1;
+        int ly = int(gl_LocalInvocationID.y) + 1;
+        vec3 around = (sRtTile[ly - 1][lx] + sRtTile[ly + 1][lx] + sRtTile[ly][lx - 1] + sRtTile[ly][lx + 1]) * (1.0 / 6.0)
+                + (sRtTile[ly - 1][lx - 1] + sRtTile[ly - 1][lx + 1] + sRtTile[ly + 1][lx - 1] + sRtTile[ly + 1][lx + 1]) * (1.0 / 12.0);
+        vec3 aroundLdr = tonemap(around, exposure, uv);
+        // Bloom is low frequency: compare the un-bloomed centre so the glow itself is not 'sharpened'.
+        vec3 centerLdr = hdrModified ? tonemap(rtRgb, exposure, uv) : ldr;
+        float delta = clamp(dot(centerLdr - aroundLdr, vec3(1.0 / 3.0)), -0.003, 0.003);
+        float luma = dot(ldr, vec3(0.2126, 0.7152, 0.0722));
+        ldr = clamp(ldr + delta * 6.3 * (1.0 - blurAmount) * pc.detailSharpen * sqrt(max(luma, 0.0)) * normalize(ldr + 1e-8), 0.0, 1.0);
+    }
+    imageStore(outputImage, pix, vec4(ldr, 1.0));
+
+    if (pc.hdrEnabled != 0) {
+        imageStore(hdrImage, pix, vec4(tonemapHdr(hdr, exposure, uv), 1.0));
+    }
+}

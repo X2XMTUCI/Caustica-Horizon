@@ -47,6 +47,19 @@ final class VoxyMesh {
    private byte[] waterByBlock = new byte[256];
    private final VoxyMesh.Look[] mask = new VoxyMesh.Look[1024];
    private static final long[] EMPTY = new long[0];
+   // A column holds a sliding window of world sections. Keep scratch storage
+   // thread-confined, never expose it to Voxy or a published quad snapshot.
+   private static final ThreadLocal<Slabs> SLABS = ThreadLocal.withInitial(Slabs::new);
+   private static final class Slabs {
+      final long[][] slots = new long[16][];
+      int next;
+      long[] take() {
+         if (next >= slots.length) return new long[32768];
+         if (slots[next] == null) slots[next] = new long[32768];
+         return slots[next++];
+      }
+   }
+   private final Slabs scratch = SLABS.get();
 
    VoxyMesh(WorldEngine engine, RegistryAccess registries, int minY, int maxY) {
       this(engine, registries, minY, maxY, false);
@@ -101,6 +114,7 @@ final class VoxyMesh {
    }
 
    SectionSnapshot build(VoxyTerrain.Tile tile, long version, int sourceLevel, int generationLevel) {
+      this.scratch.next = 0;
       this.incomplete = false;
       this.requestedLevel = generationLevel;
       if (this.detailRequests != null) {
@@ -113,6 +127,7 @@ final class VoxyMesh {
          VoxyTerrain.Tile source = tile;
 
          while (true) {
+            this.scratch.next = 0;
             SectionSnapshot mesh = this.build(tile, source, version);
             if (mesh != null) {
                this.refine(source.level(), tile.level(), tile.minX(), tile.minZ());
@@ -138,7 +153,7 @@ final class VoxyMesh {
       byte[] sourceLevels = new byte[top.length];
       int originX = tile.minX() - cell / 2;
       int originZ = tile.minZ() - cell / 2;
-      long[] slab = new long[32768];
+      long[] slab = this.scratch.take();
       int[] pending = new int[top.length];
       int remaining = top.length;
 
@@ -425,6 +440,7 @@ final class VoxyMesh {
                mesh = new Builder(512);
             }
 
+            if(size >= 16) classify(slab);
             for (Direction side : DIRECTIONS) {
                Axis axis = side.getAxis();
                int firstPlane = axis.choose(startX, 0, startZ);
@@ -435,9 +451,10 @@ final class VoxyMesh {
                   : new VoxyMesh.FaceBounds(minU, minU + size, 0, 32);
 
                for (int plane = firstPlane; plane < firstPlane + planeCount; plane++) {
-                  if (this.fillMask(column, slab, sy, side, plane, bounds)) {
+                  if ((size < 16 || mayEmit(axis, side, plane)) && this.fillMask(column, slab, sy, side, plane, bounds)) {
                      water += this.emit(mesh, side, plane, (sy - lower) * width, step, bounds, startX, startZ);
                      if (mesh.size() > 2048) {
+                        this.scratch.next = 0;
                         return this.buildSurface(tile, source, version);
                      }
                   }
@@ -557,7 +574,8 @@ final class VoxyMesh {
       } else {
          long[] var4;
          try {
-            var4 = section.copyData();
+            var4 = this.scratch.take();
+            section.copyDataTo(var4);
          } finally {
             section.release();
          }
@@ -595,6 +613,60 @@ final class VoxyMesh {
          false
       );
    }
+
+   // If a whole slice is empty, it can't emit. If the next slice consists
+   // of opaque voxels, fillMask would reject every face. Water-water faces
+   // are hidden too. Border slices still consult the neighboring section.
+   private final int[] filledPlanes = new int[3];
+   private final int[] airPlanes = new int[3];
+   private final int[] waterPlanes = new int[3];
+   private final int[] solidPlanes = new int[3];
+
+   private void classify(long[] slab) {
+      Arrays.fill(filledPlanes, 0);
+      Arrays.fill(airPlanes, 0);
+      Arrays.fill(waterPlanes, 0);
+      Arrays.fill(solidPlanes, 0);
+      int lastId = -1;
+      boolean water = false;
+      for (int y = 0; y < 32; y++) {
+         for (int z = 0; z < 32; z++) {
+            int present = 0, liquid = 0;
+            for (int x = 0; x < 32; x++) {
+               long v = slab[WorldSection.getIndex(x, y, z)];
+               if (Mapper.isAir(v)) continue;
+               present |= 1 << x;
+               int id = Mapper.getBlockId(v);
+               if (id != lastId) {
+                  lastId = id;
+                  water = isWater(id);
+               }
+               if (water) liquid |= 1 << x;
+            }
+            markPlanes(filledPlanes, present, y, z);
+            markPlanes(airPlanes, ~present, y, z);
+            markPlanes(waterPlanes, liquid, y, z);
+            markPlanes(solidPlanes, present & ~liquid, y, z);
+         }
+      }
+   }
+
+   private static void markPlanes(int[] masks, int row, int y, int z) {
+      if (row == 0) return;
+      masks[0] |= row;
+      masks[1] |= 1 << y;
+      masks[2] |= 1 << z;
+   }
+
+   private boolean mayEmit(Axis axis, Direction side, int plane) {
+      int a = axis.choose(0, 1, 2);
+      if ((filledPlanes[a] & (1 << plane)) == 0) return false;
+      int near = plane + (side.getAxisDirection() == AxisDirection.POSITIVE ? 1 : -1);
+      if (near < 0 || near >= 32) return true;
+      return (airPlanes[a] & (1 << near)) != 0 ||
+         ((waterPlanes[a] & (1 << near)) != 0 && (solidPlanes[a] & (1 << plane)) != 0);
+   }
+
 
    private boolean fillMask(VoxyMesh.Column column, long[] slab, int sy, Direction side, int plane, VoxyMesh.FaceBounds bounds) {
       Axis axis = side.getAxis();
@@ -757,7 +829,7 @@ final class VoxyMesh {
       private final Long2ObjectOpenHashMap<long[]> sections;
 
       Column(VoxyTerrain.Tile tile, int lower, int upper) {
-         Objects.requireNonNull(VoxyMesh.this);
+
          super();
          this.sections = new Long2ObjectOpenHashMap();
          this.tile = tile;

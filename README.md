@@ -1,10 +1,10 @@
-# Caustica Horizon · Fabric 26.2 · MFG Vulkan 1.2.1
+# Caustica Horizon · Fabric 26.2 · MFG Vulkan 1.2.4
 
 **[OpenCL 0.1.0 · Voxy, TerraBlender, Horizon Streaming and SER](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-opencl-0.1.0)** · [Установка модулей / Add-on guide](horizon-26.2/performance/README.md)
 
-**[Скачать JAR / Download](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-mfg-1.2.1)** · [Установка и настройка / Setup](horizon-26.2/README.md) · [Build from source](horizon-26.2/BUILD.md)
+**[Скачать JAR / Download](https://github.com/X2XMTUCI/Caustica-Horizon/releases/tag/horizon-26.2-mfg-1.2.4)** · [Установка и настройка / Setup](horizon-26.2/README.md) · [Build from source](horizon-26.2/BUILD.md)
 
-Ветка для Minecraft 26.2 с Vulkan, Frame Warp и генерацией DLSS-G. В релизе есть основной рендерер и отдельные мосты для MFG Unlock, Voxy и Aeronautics.
+Ветка для Minecraft 26.2 с Vulkan, Frame Warp и генерацией DLSS-G. В релизе есть основной рендерер, Skin Light Grip и мосты для MFG Unlock, Voxy и Aeronautics.
 
 This community profile is based on [West68/Caustica-Horizon 3.2.0-alpha.9](https://github.com/West68/Caustica-Horizon/tree/505a852fefbd5c6c77fb646cd3bdadc7c9649d1a). Its renderer changes, native bridge, optional integrations and build instructions live in [horizon-26.2](horizon-26.2). The original project documentation follows.
 

@@ -12,9 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = Path(__file__).resolve().parent
 BASE_HASH = "71c6a70b07fb37b70e92261845c935a1d9d6d601c7119804025a3e2cd40beb80"
 OUTPUT = {
-    "renderer": "Caustica-Horizon-26.2-fabric-3.2.0-alpha.9-horizon.1.jar",
-    "mfg": "Caustica-MFG-Vulkan-26.2-1.2.1.jar",
-    "voxy": "caustica-horizon-voxy-1.10.0+mc26.2.jar",
+    "renderer": "Caustica-Horizon-26.2-fabric-3.2.0-alpha.9-local.jar",
+    "mfg": "Caustica-MFG-Vulkan-26.2-1.2.4.jar",
+    "voxy": "caustica-horizon-voxy-1.10.1+mc26.2.jar",
+    "skin-light-grip": "skin-light-grip-1.0.0+26.2.jar",
     "aeronautics": "aeronautics-caustica-26.2-1.0.0.jar",
 }
 
@@ -60,14 +61,14 @@ def native(opts, tmp, target):
     run([tmp/"compile_edge.exe",src/"edge.hlsl"],tmp)
     libs = "kernel32 user32 shell32 ole32 uuid advapi32 d3d12 dxgi d3dcompiler version".split()
     flags = ["/W3","/permissive-","/DWIN32_LEAN_AND_MEAN","/DNOMINMAX","/DUNICODE","/D_UNICODE",
-             *["/I"+str(x) for x in (tmp,src/"mfgunlock",inc,inc/"win32",sdk)]]
+             *["/I"+str(x) for x in (tmp,src/"mfgunlock",inc,inc/"win32",sdk,Path(os.environ["VULKAN_SDK"])/"Include")]]
     link = ["/link","/OPT:REF","/OPT:ICF",*[s+".lib" for s in libs]]
     run([*common,*flags,"/LD","/Fe:CausticaMfgVk.dll",src/"bridge.cpp",*link],tmp)
     shutil.copy2(tmp/"CausticaMfgVk.dll",target)
     if opts.probe:
         run([*common,*flags,"/DPROBE","/Fe:EdgeProbe.exe",HERE/"tests/EdgeProbe.cpp",*link],tmp)
         shutil.copy2(tmp/"EdgeProbe.exe",opts.output)
-    for kernel in ("turn","guides"):
+    for kernel in ("turn","guides","ngx_guides","ngx_border"):
         run([opts.slang,src/(kernel+".comp.slang"),"-target","spirv","-profile","spirv_1_5",
              "-O2","-o",target/(kernel+".spv")],tmp)
 
@@ -119,7 +120,7 @@ def build(opts, tmp):
     classes(cp,HERE/"tools",tmp/"tools",tmp,jdk)
     run([jdk/"java","-cp",os.pathsep.join(map(str,[tmp/"tools",*cp])),"CompileApi",opts.client],tmp)
     outputs = {}
-    for mod in ("renderer","mfg","voxy","aeronautics"):
+    for mod in OUTPUT:
         if mod not in opts.modules:
             continue
         tree = tmp / mod
@@ -128,6 +129,9 @@ def build(opts, tmp):
         classes([tmp/"compile-api",base,*cp],HERE/mod/"java",tree,tmp,jdk)
         if mod == "renderer":
             shaders(opts.slang,tmp,tree/"caustica/rt")
+            shader_cp = [f for f in cp if f.name.startswith(("lwjgl-3.4.3", "lwjgl-shaderc-3.4.3"))]
+            run([jdk/"java","-cp",os.pathsep.join(map(str,[tmp/"tools",*shader_cp])),"CompileDisplay",
+                 HERE/"renderer/shaders/display/display.comp", tree/"caustica/rt/display.comp.spv"],tmp)
         elif mod == "mfg":
             native(opts,tmp,tree/"native")
         for f in ("COPYING","COPYING.LESSER","LICENSE.md","THIRD_PARTY_NOTICES.md"):

@@ -35,7 +35,7 @@ public final class VoxyTerrain {
    private static final int MAX_COLUMNS = 768;
    private static final int MAX_ROOT_COLUMNS = 384;
    private static final int FIXED_PAGE_RADIUS = 12;
-   private static final int WORKERS = Math.clamp((long)(Runtime.getRuntime().availableProcessors() / 4), 1, 3);
+   private static final int WORKERS = Math.clamp((long)(Runtime.getRuntime().availableProcessors() / 6), 1, 2);
    private static final int MAX_IN_FLIGHT = 2 * WORKERS;
    private static final int MAX_CHANGED_SECTIONS = 4096;
    private static final int REFINEMENT_COOLDOWN = 200;
@@ -65,7 +65,7 @@ public final class VoxyTerrain {
    private long epoch;
    private VoxyTextures textures;
    private int dispatch;
-   private int coverageBand;
+   private int coverageBand, lastPurge;
    private int tick;
    private long revision;
    private boolean warned;
@@ -383,6 +383,16 @@ public final class VoxyTerrain {
                List<VoxyTerrain.Tile> pages = this.pagesByRoot.get(rootKey(x, z));
                if (pages != null) {
                   for (VoxyTerrain.Tile tilex : pages) {
+                     // Only invalidate completed adaptive meshes from the mip they read.
+                     // Missing or fallback meshes still watch their coarser parents.
+                     if (tilex.grid == LodGrid.ADAPTIVE && !this.processing.containsKey(tilex)) {
+                        int level = WorldEngine.getLevel(key);
+                        if (level < tilex.level) continue;
+                        if (level > tilex.level) {
+                           Result built = this.cache.get(tilex);
+                           if (built != null && built.refreshTick == Integer.MAX_VALUE) continue;
+                        }
+                     }
                      if (tilex.minX() <= maxX && tilex.minZ() <= maxZ && tilex.minX() + tilex.width() > minX && tilex.minZ() + tilex.width() > minZ) {
                         this.dirtyTiles.add(tilex);
                      }
@@ -467,7 +477,10 @@ public final class VoxyTerrain {
 
    private void requestRefinement(long[] sections) {
       if (sections.length != 0 && SeedGenDetail.active(this.world)) {
-         this.requestedDetail.long2IntEntrySet().removeIf(entry -> this.tick - entry.getIntValue() >= 200);
+         if (this.lastPurge != this.tick) {
+            this.lastPurge = this.tick;
+            this.requestedDetail.long2IntEntrySet().removeIf(entry -> this.tick - entry.getIntValue() >= REFINEMENT_COOLDOWN);
+         }
 
          for (long section : sections) {
             if (!this.requestedDetail.containsKey(section)) {

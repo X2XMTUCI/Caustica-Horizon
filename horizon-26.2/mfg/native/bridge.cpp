@@ -123,6 +123,7 @@ int wmain(int argc,wchar_t**argv){
 }
 #else
 #define JNI_FN(name) JNICALL Java_sungu_mfg_Warp_##name
+#include "vk_ngx.hpp"
 extern "C" JNIEXPORT jint JNI_FN(config)(JNIEnv*,jclass) {
     try {
         HMODULE addon=GetModuleHandleW(L"renodx-mfgunlock.addon64");

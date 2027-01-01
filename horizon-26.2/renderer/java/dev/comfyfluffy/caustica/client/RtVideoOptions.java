@@ -73,6 +73,8 @@ public final class RtVideoOptions {
                     row(scalar("gamma", CausticaConfig.Rt.Look.GAMMA, .5f, 2f), CausticaConfig.Rt.Look.GAMMA),
                     row(scalar("shadowLift", CausticaConfig.Rt.Look.SHADOW_LIFT, 0f, .25f), CausticaConfig.Rt.Look.SHADOW_LIFT),
                     row(scalar("highlightSoftness", CausticaConfig.Rt.Look.HIGHLIGHT_SOFTNESS, 0f, 2f), CausticaConfig.Rt.Look.HIGHLIGHT_SOFTNESS),
+                    row(bool("caustica.enhanced.motionBlur", CausticaConfig.Rt.Look.MOTION_BLUR), CausticaConfig.Rt.Look.MOTION_BLUR),
+                    row(scalar("motionBlurStrength", CausticaConfig.Rt.Look.SHUTTER, 0f, 1f), CausticaConfig.Rt.Look.SHUTTER),
                     row(scalar("bloom", CausticaConfig.Rt.Look.BLOOM, 0f, 3f), CausticaConfig.Rt.Look.BLOOM),
                     row(scalar("detailSharpen", CausticaConfig.Rt.Look.DETAIL_SHARPEN, 0f, 3f), CausticaConfig.Rt.Look.DETAIL_SHARPEN)),
                 section("exposure",

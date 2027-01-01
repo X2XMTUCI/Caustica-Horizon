@@ -937,6 +937,8 @@ public final class CausticaConfig {
         }
 
         public static final class Look {
+            public static final BooleanSetting MOTION_BLUR=bool("caustica.rt.motionBlur","post-processing.motion-blur.enabled",true);
+            public static final FloatSetting SHUTTER=clampedFloat("caustica.rt.motionBlurStrength","post-processing.motion-blur.strength",.35f,0f,1f);
             public static final FloatSetting BLOOM=clampedFloat("caustica.rt.look.bloom","look.bloom",1f,0f,3f);
             public static final FloatSetting STAR_DENSITY =
                     clampedFloat("caustica.rt.look.starDensity", "look.star-density", 1f, 0f, 1f);

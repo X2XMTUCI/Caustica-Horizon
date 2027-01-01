@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "caustica_horizon_voxy",
-  "version": "1.10.0+mc26.2",
+  "version": "1.10.1+mc26.2",
   "name": "Caustica Horizon Voxy Bridge",
   "description": "Renders Voxy terrain, SeedGen LODs and Physics Mod Pro dynamic blocks in Caustica Horizon's Vulkan ray tracer.",
   "environment": "client",

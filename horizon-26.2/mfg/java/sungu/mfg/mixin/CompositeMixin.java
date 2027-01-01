@@ -14,6 +14,7 @@ import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 abstract class CompositeMixin {
     @Shadow private boolean fgInputsReadyThisFrame;
     @Shadow private RtImage gDepth;
+    @Shadow private RtImage gMotion;
     @Shadow @Final private Matrix4f frameProjection;
     @Shadow @Final private Matrix4f frameViewRotation;
     @Shadow public abstract boolean isHdrPresentActive();
@@ -24,7 +25,7 @@ abstract class CompositeMixin {
         if(fgInputsReadyThisFrame)Warp.beforeUi(main,gDepth,frameProjection,frameViewRotation,isHdrPresentActive());
     }
     @ModifyArgs(method="submitStreamlineFrame",at=@At(value="INVOKE",target="Ldev/comfyfluffy/caustica/rt/pipeline/RtStreamlineFg;submitFrame(JIIIIILdev/comfyfluffy/caustica/rt/accel/RtImage;Ldev/comfyfluffy/caustica/rt/accel/RtImage;Ldev/comfyfluffy/caustica/rt/accel/RtImage;ILdev/comfyfluffy/caustica/rt/accel/RtImage;Lorg/joml/Matrix4fc;Lorg/joml/Matrix4fc;Lorg/joml/Matrix4fc;Lorg/joml/Matrix4fc;FFDDDFFFZ)Z"))
-    private void mfg$guides(Args args){Warp.tag(args);}
+    private void mfg$guides(Args args){Warp.tag(args,gDepth,gMotion);}
     @Inject(method="submitStreamlineFrame",at=@At("RETURN"))
     private void mfg$submitted(CallbackInfoReturnable<Boolean> ci){Warp.submitted(ci.getReturnValueZ());}
 }
